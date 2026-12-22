@@ -3084,9 +3084,6 @@ export default function PrescriptionModal({ isOpen, onClose, patientData }) {
                 {/* Right: Doctor Info & QR Code */}
                 <div style={{ textAlign: 'right', display: 'flex', gap: '12px', alignItems: 'flex-start' }}>
                   <div>
-                    <h2 style={{ fontSize: '18px', fontWeight: 'bold', margin: 0, color: '#0f172a' }}>
-                      {clinic.doctorName}
-                    </h2>
                     <div style={{ fontSize: '11px', color: '#475569', fontWeight: 500 }}>
                       {clinic.doctorDegree}
                     </div>
