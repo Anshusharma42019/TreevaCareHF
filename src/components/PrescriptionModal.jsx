@@ -1010,15 +1010,28 @@ export default function PrescriptionModal({ isOpen, onClose, patientData }) {
 
     const verifierVal = getVerifierName(patientData) || '';
 
-    setPatientInfo((prev) => ({
-      ...prev,
+    setPatientInfo({
       name: patientData.patientName || patientData.billing_customer_name || patientData.customer_name || patientData.name || 'Patient',
+      gender: 'Male',
+      statusTag: '(New)',
       mobile: patientData.mobile || patientData.billing_phone || patientData.phone_number || patientData.phone || '',
       pid: cleanPid,
-      prescriptionId: patientData.prescriptionId || `${randomPrescId} (${(patientData.state || 'INDIA').toUpperCase()})`,
+      date: new Date().toISOString().replace('T', ' ').slice(0, 19),
       amount: patientData.amount ? `₹${patientData.amount} (${patientData.payment_type || patientData.paymentMethod || 'cod'})` : patientData.sub_total ? `₹${patientData.sub_total} (cod)` : '',
+      prescriptionId: patientData.prescriptionId || `${randomPrescId} (${(patientData.state || 'INDIA').toUpperCase()})`,
+      age: '',
+      weight: '',
+      since: '',
+      profession: '',
+      previousMedicines: 'No',
+      otherMedicines: 'No',
+      treatingFor: '',
+      printTime: new Date().toISOString().replace('T', ' ').slice(0, 19),
+      extraDetails: '',
+      marriedStatus: '',
+      assasaryComplain: 'No',
       verifierName: verifierVal,
-    }));
+    });
 
     const cleanMobile = (patientData.mobile || patientData.billing_phone || patientData.phone_number || patientData.phone || '').replace(/\D/g, '').slice(-10);
 
@@ -1042,10 +1055,13 @@ export default function PrescriptionModal({ isOpen, onClose, patientData }) {
         .catch(() => {});
     };
 
+    const isShipmentOrder = (o) => Boolean(o && (o.platform === 'shipmaxx' || o.order_id || o.awb_code || o.length !== undefined));
+
     const applyVitals = (obj) => {
-      if (!obj) return;
+      if (!obj || typeof obj !== 'object') return;
       const a = obj.age ?? obj.lead?.age ?? obj.lead_id?.age;
-      const w = obj.weight ?? obj.lead?.weight ?? obj.lead_id?.weight;
+      // On ShipMaxx orders, obj.weight is parcel weight (kg), not patient body weight
+      const w = (isShipmentOrder(obj) ? undefined : obj.weight) ?? obj.lead?.weight ?? obj.lead_id?.weight;
       const g = obj.gender ?? obj.lead?.gender ?? obj.lead_id?.gender ?? obj.sex;
       const m = obj.maritalStatus ?? obj.marriedStatus ?? obj.marital_status ?? obj.marital ?? obj.lead?.maritalStatus ?? obj.lead_id?.maritalStatus ?? obj.lead?.marriedStatus;
       const p = obj.occupation ?? obj.profession ?? obj.lead?.occupation ?? obj.lead_id?.occupation;
@@ -1106,14 +1122,15 @@ export default function PrescriptionModal({ isOpen, onClose, patientData }) {
       setSelectedKitNumber(initKit);
       setSelectedKitName(`Kit ${initKit}`);
 
-      // Check if vitals already present in patientData
-      const hasVitals = Boolean(
-        (patientData.age && patientData.age !== '-') ||
-        (patientData.weight && patientData.weight !== '-') ||
-        (patientData.problem) ||
-        (patientData.lead?.age && patientData.lead?.age !== '-') ||
-        (patientData.lead?.problem) ||
-        (patientData.raw?.age && patientData.raw?.age !== '-')
+      // Check if ALL vitals are already present in patientData or its populated lead
+      const hasVal = (v) => v !== undefined && v !== null && v !== '' && v !== '-';
+      const leadObj = patientData.lead || patientData.lead_id || patientData.raw?.lead || {};
+      const hasAllVitals = Boolean(
+        (hasVal(patientData.age) || hasVal(leadObj.age)) &&
+        ((!isShipmentOrder(patientData) && hasVal(patientData.weight)) || hasVal(leadObj.weight)) &&
+        (hasVal(patientData.maritalStatus) || hasVal(patientData.marriedStatus) || hasVal(leadObj.maritalStatus)) &&
+        (hasVal(patientData.occupation) || hasVal(patientData.profession) || hasVal(leadObj.occupation)) &&
+        (hasVal(patientData.problemDuration) || hasVal(patientData.since) || hasVal(leadObj.problemDuration))
       );
 
       let isCancelled = false;
@@ -1136,25 +1153,31 @@ export default function PrescriptionModal({ isOpen, onClose, patientData }) {
         );
       }
 
-      // 2b. Only fetch lead details if vitals are genuinely missing from patientData
-      if (!hasVitals && leadId) {
-        fetchPromises.push(
-          API.get(`/leads/${leadId}`)
-            .then((res) => ({ type: 'lead', data: res.data?.data || res.data }))
-            .catch(() => null)
-        );
-      } else if (!hasVitals && cleanMobile && cleanMobile.length >= 10) {
-        // Fallback search only when no leadId is available and vitals are missing
-        fetchPromises.push(
-          API.get('/leads/search-phone', { params: { phone: cleanMobile } })
-            .then((res) => ({ type: 'phoneSearch', data: res.data?.data || res.data }))
-            .catch(() => null)
-        );
+      // 2b. Fetch lead & phone search whenever any vital field is missing
+      if (!hasAllVitals) {
+        if (leadId && isMongoId(String(leadId))) {
+          fetchPromises.push(
+            API.get(`/leads/${leadId}`)
+              .then((res) => ({ type: 'lead', data: res.data?.data || res.data }))
+              .catch(() => null)
+          );
+        }
+        if (cleanMobile && cleanMobile.length >= 10) {
+          fetchPromises.push(
+            API.get('/leads/search-phone', { params: { phone: cleanMobile } })
+              .then((res) => ({ type: 'phoneSearch', data: res.data?.data || res.data }))
+              .catch(() => null)
+          );
+        }
       }
 
-      // 2c. Only fetch verification if explicitly referenced as a verification document
-      const explicitVerificationId = patientData.verificationId || (patientData.type === 'verification' ? targetId : null);
-      if (!hasVitals && explicitVerificationId) {
+      // 2c. Fetch verification if referenced as a verification document or verification_id
+      const explicitVerificationId =
+        patientData.verificationId ||
+        patientData.verification_id?._id ||
+        (isMongoId(String(patientData.verification_id || '')) ? patientData.verification_id : null) ||
+        (patientData.type === 'verification' ? targetId : null);
+      if (!hasAllVitals && explicitVerificationId) {
         fetchPromises.push(
           API.get(`/verification/${explicitVerificationId}`)
             .then((res) => ({ type: 'verification', data: res.data?.data || res.data }))
@@ -1167,23 +1190,28 @@ export default function PrescriptionModal({ isOpen, onClose, patientData }) {
         if (isCancelled) return;
 
         let prescriptionResult = null;
-        let fallbackVitalsObj = null;
+        let leadResult = null;
+        let verificationResult = null;
+        let phoneSearchResult = null;
 
         for (const res of results) {
           if (!res) continue;
           if (res.type === 'prescription') {
             prescriptionResult = res.data;
-          } else if (res.type === 'lead' || res.type === 'verification') {
-            if (!fallbackVitalsObj) fallbackVitalsObj = res.data;
+          } else if (res.type === 'lead') {
+            leadResult = res.data;
+          } else if (res.type === 'verification') {
+            verificationResult = res.data;
           } else if (res.type === 'phoneSearch' && Array.isArray(res.data) && res.data.length > 0) {
-            if (!fallbackVitalsObj) {
-              fallbackVitalsObj = res.data.find((item) => item.age || item.weight || item.occupation || item.problemDuration) || res.data[0];
-            }
+            phoneSearchResult =
+              res.data.find((item) => item.age || item.weight || item.occupation || item.problemDuration || item.maritalStatus) ||
+              res.data[0];
           }
         }
 
-        // Apply fallback vitals if available
-        if (fallbackVitalsObj) {
+        // Apply fallback vitals in order of specificity so every missing field gets filled
+        for (const fallbackVitalsObj of [phoneSearchResult, leadResult, verificationResult]) {
+          if (!fallbackVitalsObj) continue;
           const doc = getAssignedDoctorName(fallbackVitalsObj);
           if (doc) {
             setClinic((prev) => ({ ...prev, doctorName: formatDocTitle(doc) }));
