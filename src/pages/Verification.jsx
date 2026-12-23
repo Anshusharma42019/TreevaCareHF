@@ -2,6 +2,7 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
+import { useToast } from '../context/ToastContext';
 import { getVerificationRecords, syncVerificationRecords, updateVerificationStatus, updateVerificationRecord, updateTask, deleteVerificationRecord, getOnHoldVerificationRecords } from '../services/task.service';
 import { useAutoRefresh } from '../hooks/useAutoRefresh';
 import { updateLead, markCNP, createCallAgain } from '../services/lead.service';
@@ -46,14 +47,15 @@ const getDisplayKit = (record) => {
   return kit;
 };
 
-const DetailRow = ({ label, value }) => {
-  if (!value) return null;
-  const isMultiLine = typeof value === 'string' && (value.includes('\n') || ['problem', 'other problems', 'description', 'full address', 'address'].includes(label.toLowerCase()));
+const DetailRow = ({ label, value, showEmpty = false }) => {
+  if (!value && !showEmpty) return null;
+  const displayValue = value || '—';
+  const isMultiLine = typeof displayValue === 'string' && (displayValue.includes('\n') || ['problem', 'other problems', 'description', 'full address', 'address'].includes(label.toLowerCase()));
   return (
     <div className="flex items-start gap-3 py-2 border-b border-gray-50 last:border-0">
       <span className="text-[10px] font-bold uppercase tracking-widest text-gray-400 w-28 shrink-0 mt-0.5">{label}</span>
-      <span className={`text-sm text-gray-800 font-medium flex-1 whitespace-pre-wrap leading-relaxed ${isMultiLine ? '' : 'capitalize'}`}>
-        {value}
+      <span className={`text-sm font-medium flex-1 whitespace-pre-wrap leading-relaxed ${value ? 'text-gray-800' : 'text-gray-300'} ${isMultiLine ? '' : 'capitalize'}`}>
+        {displayValue}
       </span>
     </div>
   );
@@ -70,6 +72,7 @@ const inputCls = "w-full border border-gray-200 rounded-xl px-4 py-2 text-sm bg-
 
 export default function Verification() {
   const { user } = useAuth();
+  const toast = useToast();
   const canManage = user?.role === 'admin' || user?.role === 'manager';
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -248,17 +251,16 @@ export default function Verification() {
 
   const flattenRecord = (r) => {
     const taskData = r.task && typeof r.task === 'object' ? r.task : {};
-    // Exclude fields that are already populated on the verification record itself
-    // so task's raw ObjectId doesn't override the populated assignedTo/verifiedBy objects
-    const filteredTaskData = Object.fromEntries(
-      Object.entries(taskData).filter(([k, v]) =>
-        v !== null && v !== undefined && v !== '' &&
-        !['assignedTo', 'verifiedBy', 'createdBy', '_id', '__v'].includes(k)
-      )
-    );
+    // Only use task fields as fallback when verification record itself is missing them
+    const merged = { ...r };
+    for (const [k, v] of Object.entries(taskData)) {
+      if (['assignedTo', 'verifiedBy', 'createdBy', '_id', '__v'].includes(k)) continue;
+      if ((merged[k] === null || merged[k] === undefined || merged[k] === '') && v !== null && v !== undefined && v !== '') {
+        merged[k] = v;
+      }
+    }
     return {
-      ...r,
-      ...filteredTaskData,
+      ...merged,
       _id: r._id,
       status: r.status,
       lead: r.lead,
@@ -286,25 +288,25 @@ export default function Verification() {
       name: selected.lead?.name || '',
       phone: selected.lead?.phone || '',
       description: selected.description || '',
-      problem: selected.problem || '',
-      age: selected.age || '',
-      weight: selected.weight || '',
-      height: selected.height || '',
+      problem: selected.problem || selected.lead?.problem || '',
+      age: selected.age ?? selected.lead?.age ?? '',
+      weight: selected.weight ?? selected.lead?.weight ?? '',
+      height: selected.height ?? selected.lead?.height ?? '',
       gender: selected.gender || selected.lead?.gender || '',
       occupation: selected.occupation || selected.lead?.occupation || '',
       maritalStatus: selected.maritalStatus || selected.lead?.maritalStatus || '',
       otherProblems: selected.otherProblems || '',
-      problemDuration: selected.problemDuration || '',
-      cityVillageType: selected.cityVillageType || 'city',
-      cityVillage: selected.cityVillage || '',
-      houseNo: selected.houseNo || '',
-      postOffice: selected.postOffice || '',
-      district: selected.district || '',
-      landmark: selected.landmark || '',
-      pincode: selected.pincode || '',
-      state: selected.state || '',
+      problemDuration: selected.problemDuration || selected.lead?.problemDuration || '',
+      cityVillageType: selected.cityVillageType || selected.lead?.cityVillageType || 'city',
+      cityVillage: selected.cityVillage || selected.lead?.cityVillage || '',
+      houseNo: selected.houseNo || selected.lead?.houseNo || '',
+      postOffice: selected.postOffice || selected.lead?.postOffice || '',
+      district: selected.district || selected.lead?.district || '',
+      landmark: selected.landmark || selected.lead?.landmark || '',
+      pincode: selected.pincode || selected.lead?.pincode || '',
+      state: selected.state || selected.lead?.state || '',
       reminderAt: selected.reminderAt ? selected.reminderAt.slice(0, 10) : '',
-      price: selected.price || '',
+      price: selected.price ?? selected.lead?.price ?? selected.lead?.revenue ?? '',
     });
     setEditMode(true);
   };
@@ -313,19 +315,59 @@ export default function Verification() {
     if (e) e.preventDefault();
     setSaving(true);
     try {
-      const { name, phone, ...verificationFields } = editForm;
-      await updateVerificationRecord(selected._id, verificationFields);
-      if (selected.lead?._id) await updateLead(selected.lead._id, { name, phone });
+      const { name, phone, ...rawFields } = editForm;
+      const verificationFields = { ...rawFields };
+      for (const numKey of ['age', 'weight', 'height', 'price']) {
+        if (verificationFields[numKey] === '' || verificationFields[numKey] === undefined) {
+          verificationFields[numKey] = null;
+        } else {
+          const parsed = Number(verificationFields[numKey]);
+          verificationFields[numKey] = Number.isNaN(parsed) ? null : parsed;
+        }
+      }
+      if (!verificationFields.reminderAt) verificationFields.reminderAt = null;
+
+      let updatedRecord = null;
+      if (selected._isPipelineOnly) {
+        const leadPayload = {
+          ...verificationFields,
+          ...(name?.trim() ? { name: name.trim() } : {}),
+          ...(phone?.trim() ? { phone: phone.trim() } : {}),
+        };
+        const updatedLead = await updateLead(selected._id, leadPayload);
+        updatedRecord = {
+          ...selected,
+          ...verificationFields,
+          lead: { ...(selected.lead || {}), ...(updatedLead || {}), name, phone },
+        };
+      } else {
+        updatedRecord = await updateVerificationRecord(selected._id, verificationFields);
+        const leadId = selected.lead?._id || (typeof selected.lead === 'string' ? selected.lead : null);
+        if (leadId && (name?.trim() || phone?.trim())) {
+          const leadUpdate = {};
+          if (name?.trim()) leadUpdate.name = name.trim();
+          if (phone?.trim()) leadUpdate.phone = phone.trim();
+          await updateLead(leadId, leadUpdate);
+        }
+      }
 
       // Reload both pending and on-hold lists so neither tab goes stale
       load(true);
       loadOnHold(true);
 
-      const flattened = flattenRecord({ ...selected, ...verificationFields });
+      const merged = updatedRecord
+        ? { ...selected, ...updatedRecord, ...verificationFields }
+        : { ...selected, ...verificationFields };
+      const flattened = flattenRecord(merged);
       setSelected({ ...flattened, lead: { ...(flattened.lead || selected.lead || {}), name, phone } });
       setEditMode(false);
-    } catch (e) { /* ignore */ }
-    finally { setSaving(false); }
+      toast.success('Changes saved successfully');
+    } catch (err) {
+      const msg = err?.response?.data?.message || err?.message || 'Failed to save changes';
+      toast.error(msg);
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleStatusUpdate = async (status, holdDate = null, holdReason = null) => {
@@ -412,12 +454,19 @@ export default function Verification() {
     sf('pincode', val);
     if (val.length !== 6) return;
     try {
-      const res = await fetch(`${import.meta.env.VITE_API_BASE_URL || 'https://xluxtreeva.de/api/v1'}/pincode/${val}`);
-      const data = await res.json();
+      const res = await API.get(`/pincode/${val}`);
+      const data = res.data;
       const result = Array.isArray(data) ? data[0] : data;
       if (result?.Status === 'Success') {
         const office = result.PostOffice?.[0];
-        if (office) setEditForm(f => ({ ...f, district: office.District, state: office.State }));
+        if (office) {
+          setEditForm(f => ({
+            ...f,
+            district: office.District || f.district,
+            state: office.State || f.state,
+            postOffice: f.postOffice || office.Name || '',
+          }));
+        }
       }
     } catch (e) { /* ignore */ }
   };
@@ -899,13 +948,13 @@ export default function Verification() {
 
                 <SectionHead label="Address" />
                 <DetailRow label="Full Address" value={selected.address || selected.lead?.address} />
-                <DetailRow label={(selected.cityVillageType || selected.lead?.cityVillageType) === 'village' ? 'Village' : 'City'} value={selected.cityVillage || selected.lead?.cityVillage} />
-                <DetailRow label="House No" value={selected.houseNo || selected.lead?.houseNo} />
-                <DetailRow label="Post Office" value={selected.postOffice || selected.lead?.postOffice} />
-                <DetailRow label="District" value={selected.district || selected.lead?.district} />
-                <DetailRow label="State" value={selected.state || selected.lead?.state} />
-                <DetailRow label="Pincode" value={selected.pincode || selected.lead?.pincode} />
-                <DetailRow label="Landmark" value={selected.landmark || selected.lead?.landmark} />
+                <DetailRow label={(selected.cityVillageType || selected.lead?.cityVillageType) === 'village' ? 'Village' : 'City'} value={selected.cityVillage || selected.lead?.cityVillage} showEmpty />
+                <DetailRow label="House No" value={selected.houseNo || selected.lead?.houseNo} showEmpty />
+                <DetailRow label="Post Office" value={selected.postOffice || selected.lead?.postOffice} showEmpty />
+                <DetailRow label="District" value={selected.district || selected.lead?.district} showEmpty />
+                <DetailRow label="State" value={selected.state || selected.lead?.state} showEmpty />
+                <DetailRow label="Pincode" value={selected.pincode || selected.lead?.pincode} showEmpty />
+                <DetailRow label="Landmark" value={selected.landmark || selected.lead?.landmark} showEmpty />
 
                 {selected.status === 'on_hold' && (
                   <>
@@ -1012,26 +1061,64 @@ export default function Verification() {
                     <div><label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">Problem</label>
                       <textarea rows={1} className={`${inputCls} mt-1`} value={editForm.problem} onChange={e => sf('problem', e.target.value)} /></div>
                     <div className="grid grid-cols-3 gap-2">
-                      <input type="number" placeholder="Age" className={inputCls} value={editForm.age} onChange={e => sf('age', e.target.value)} />
-                      <input type="number" placeholder="Wt" className={inputCls} value={editForm.weight} onChange={e => sf('weight', e.target.value)} />
-                      <input type="number" step="0.1" placeholder="Ht" className={inputCls} value={editForm.height} onChange={e => sf('height', e.target.value)} />
+                      <div><label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">Age</label>
+                        <input type="number" placeholder="Years" className={`${inputCls} mt-1`} value={editForm.age} onChange={e => sf('age', e.target.value)} /></div>
+                      <div><label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">Weight</label>
+                        <input type="number" placeholder="kg" className={`${inputCls} mt-1`} value={editForm.weight} onChange={e => sf('weight', e.target.value)} /></div>
+                      <div><label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">Height</label>
+                        <input type="number" step="0.1" placeholder="ft" className={`${inputCls} mt-1`} value={editForm.height} onChange={e => sf('height', e.target.value)} /></div>
                     </div>
                     <div className="grid grid-cols-3 gap-2">
-                      <select className={`${inputCls} text-xs`} value={editForm.gender || ''} onChange={e => sf('gender', e.target.value)}>
-                        <option value="">Gender</option>
-                        <option value="Male">Male</option>
-                        <option value="Female">Female</option>
-                        <option value="Other">Other</option>
-                      </select>
-                      <select className={`${inputCls} text-xs`} value={editForm.maritalStatus || ''} onChange={e => sf('maritalStatus', e.target.value)}>
-                        <option value="">Marital</option>
-                        <option value="Single">Single</option>
-                        <option value="Married">Married</option>
-                        <option value="Divorced">Divorced</option>
-                        <option value="Widowed">Widowed</option>
-                        <option value="Other">Other</option>
-                      </select>
-                      <input placeholder="Occupation" className={inputCls} value={editForm.occupation || ''} onChange={e => sf('occupation', e.target.value)} />
+                      <div><label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">Gender</label>
+                        <select className={`${inputCls} mt-1 text-xs`} value={editForm.gender || ''} onChange={e => sf('gender', e.target.value)}>
+                          <option value="">Gender</option>
+                          <option value="Male">Male</option>
+                          <option value="Female">Female</option>
+                          <option value="Other">Other</option>
+                        </select></div>
+                      <div><label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">Marital Status</label>
+                        <select className={`${inputCls} mt-1 text-xs`} value={editForm.maritalStatus || ''} onChange={e => sf('maritalStatus', e.target.value)}>
+                          <option value="">Marital</option>
+                          <option value="Single">Single</option>
+                          <option value="Married">Married</option>
+                          <option value="Divorced">Divorced</option>
+                          <option value="Widowed">Widowed</option>
+                          <option value="Other">Other</option>
+                        </select></div>
+                      <div><label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">Occupation</label>
+                        <input placeholder="Occupation" className={`${inputCls} mt-1`} value={editForm.occupation || ''} onChange={e => sf('occupation', e.target.value)} /></div>
+                    </div>
+                    <div><label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">Other Problems</label>
+                      <textarea rows={2} className={`${inputCls} mt-1`} value={editForm.otherProblems} onChange={e => sf('otherProblems', e.target.value)} /></div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div><label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">Price</label>
+                        <input type="number" className={`${inputCls} mt-1`} value={editForm.price} onChange={e => sf('price', e.target.value)} /></div>
+                      <div><label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">Call Date</label>
+                        <input type="date" className={`${inputCls} mt-1`} value={editForm.reminderAt} onChange={e => sf('reminderAt', e.target.value)} /></div>
+                    </div>
+                    <SectionHead label="Address" />
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="col-span-2">
+                        <label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">City / Village Type</label>
+                        <select className={`${inputCls} mt-1`} value={editForm.cityVillageType} onChange={e => sf('cityVillageType', e.target.value)}>
+                          <option value="city">City</option>
+                          <option value="village">Village</option>
+                        </select>
+                      </div>
+                      <div><label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">{editForm.cityVillageType === 'village' ? 'Village Name' : 'City Name'}</label>
+                        <input placeholder="City / Village" className={`${inputCls} mt-1`} value={editForm.cityVillage} onChange={e => sf('cityVillage', e.target.value)} /></div>
+                      <div><label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">Pincode</label>
+                        <input placeholder="Pincode" className={`${inputCls} mt-1`} value={editForm.pincode} onChange={e => handlePincodeChange(e.target.value)} /></div>
+                      <div><label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">House No</label>
+                        <input placeholder="House No" className={`${inputCls} mt-1`} value={editForm.houseNo} onChange={e => sf('houseNo', e.target.value)} /></div>
+                      <div><label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">Post Office</label>
+                        <input placeholder="Post Office" className={`${inputCls} mt-1`} value={editForm.postOffice} onChange={e => sf('postOffice', e.target.value)} /></div>
+                      <div><label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">Landmark</label>
+                        <input placeholder="Landmark" className={`${inputCls} mt-1`} value={editForm.landmark} onChange={e => sf('landmark', e.target.value)} /></div>
+                      <div><label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">District</label>
+                        <input placeholder="District" className={`${inputCls} mt-1`} value={editForm.district} onChange={e => sf('district', e.target.value)} /></div>
+                      <div className="col-span-2"><label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">State</label>
+                        <input placeholder="State" className={`${inputCls} mt-1`} value={editForm.state} onChange={e => sf('state', e.target.value)} /></div>
                     </div>
                   </div>
                   <div className="flex gap-2 pt-2 pb-2">
@@ -1071,22 +1158,32 @@ export default function Verification() {
                   <DetailRow label="Gender" value={selected.gender || selected.lead?.gender} />
                   <DetailRow label="Marital Status" value={selected.maritalStatus || selected.lead?.maritalStatus} />
                   <DetailRow label="Occupation" value={selected.occupation || selected.lead?.occupation} />
-                  <DetailRow label="Problem" value={selected.problem} />
-                  <DetailRow label="Duration" value={selected.problemDuration} />
+                  <DetailRow label="Problem" value={selected.problem || selected.lead?.problem} />
+                  <DetailRow label="Duration" value={selected.problemDuration || selected.lead?.problemDuration} />
+                  <DetailRow label="Age" value={selected.age ? `${selected.age} yrs` : null} />
+                  <DetailRow label="Weight" value={selected.weight ? `${selected.weight} kg` : null} />
+                  <DetailRow label="Height" value={selected.height ? `${selected.height} ft` : null} />
+                  <DetailRow label="Other Problems" value={selected.otherProblems} />
 
                   <SectionHead label="Address Details" />
-                  <DetailRow label="City/Village" value={selected.cityVillage} />
-                  <DetailRow label="Pincode" value={selected.pincode} />
-                  <DetailRow label="Landmark" value={selected.landmark} />
+                  <DetailRow label="Full Address" value={selected.address || selected.lead?.address} />
+                  <DetailRow label={(selected.cityVillageType || selected.lead?.cityVillageType) === 'village' ? 'Village' : 'City'} value={selected.cityVillage || selected.lead?.cityVillage} showEmpty />
+                  <DetailRow label="House No" value={selected.houseNo || selected.lead?.houseNo} showEmpty />
+                  <DetailRow label="Post Office" value={selected.postOffice || selected.lead?.postOffice} showEmpty />
+                  <DetailRow label="District" value={selected.district || selected.lead?.district} showEmpty />
+                  <DetailRow label="State" value={selected.state || selected.lead?.state} showEmpty />
+                  <DetailRow label="Pincode" value={selected.pincode || selected.lead?.pincode} showEmpty />
+                  <DetailRow label="Landmark" value={selected.landmark || selected.lead?.landmark} showEmpty />
 
                   <SectionHead label="Order Details" />
-                  <DetailRow label="Price" value={selected.price ? `₹${selected.price}` : null} />
+                  <DetailRow label="Price" value={selected.price != null ? `₹${selected.price}` : null} />
                   {selected.relief_percentage != null && (
                     <div className="flex items-start gap-3 py-2 border-b border-gray-50">
                       <span className="text-[10px] font-bold uppercase tracking-widest text-gray-400 w-28 shrink-0 mt-0.5">Relief %</span>
                       <span className="text-sm font-black text-emerald-600">{selected.relief_percentage}%</span>
                     </div>
                   )}
+                  <DetailRow label="Call Date" value={selected.reminderAt ? new Date(selected.reminderAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : null} />
 
                   <div className="flex flex-col gap-3 pt-6 pb-4">
                     {selected?.status === 'on_hold' ? (
@@ -1103,7 +1200,7 @@ export default function Verification() {
                           style={{ background: 'linear-gradient(135deg, #10b981, #059669)' }}>
                           <VerifyIcon className="w-4 h-4" /> DISPATCH
                         </button>
-                        <button onClick={() => setEditMode(true)}
+                        <button onClick={startEdit}
                           className="px-6 py-4 rounded-xl text-[11px] font-bold text-blue-600 bg-blue-50 border border-blue-100 transition-all active:scale-[0.98]">
                           EDIT
                         </button>
@@ -1167,8 +1264,15 @@ export default function Verification() {
               }
               await load();
               await loadOnHold();
-              const freshData = await getVerificationRecords();
-              const freshRecords = Array.isArray(freshData) ? freshData : [];
+              const freshData = await getVerificationRecords({
+                page: currentPage,
+                limit: itemsPerPage,
+                ...(department && { department }),
+                ...(dayFilter !== 'all' && { dayFilter }),
+                ...(customDate && { customDate }),
+                ...(search && { search }),
+              });
+              const freshRecords = freshData?.records || [];
               setRecords(freshRecords);
               const freshSelected = freshRecords.find(r => r._id === selected._id);
               if (freshSelected) setSelected(flattenRecord(freshSelected));
