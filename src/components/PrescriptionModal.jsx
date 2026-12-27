@@ -1109,14 +1109,30 @@ export default function PrescriptionModal({ isOpen, onClose, patientData }) {
         extractMeds(patientData.task) ||
         extractMeds(patientData.verification) ||
         extractMeds(patientData.appointment) ||
+        extractMeds(patientData.raw) ||
+        extractMeds(patientData.raw?.lead) ||
+        extractMeds(patientData.raw?.lead_id) ||
+        extractMeds(patientData.raw?.verification) ||
         [];
 
       setPrescribedMedicines(mList);
+      setAllKits([]);
+      setCurrentPrescriptionId(null);
+      setCurrentPrescriptionCreatedAt(null);
 
       // 2. Optimized Data Fetching: Parallel, targeted, and batched
-      const targetId = patientData._id || patientData.id || patientData.pid;
-      const leadId = patientData.lead?._id || patientData.lead || patientData.lead_id?._id || patientData.lead_id;
-      const taskId = patientData.task?._id || patientData.task;
+      const targetId = patientData._id || patientData.raw?._id || patientData.id || patientData.pid;
+      const orderIdVal = patientData.order_id || patientData.orderId || patientData.raw?.order_id;
+      const leadId =
+        patientData.lead?._id ||
+        patientData.lead ||
+        patientData.lead_id?._id ||
+        patientData.lead_id ||
+        patientData.raw?.lead_id?._id ||
+        patientData.raw?.lead_id ||
+        patientData.raw?.lead?._id ||
+        patientData.raw?.lead;
+      const taskId = patientData.task?._id || patientData.task || patientData.raw?.task?._id || patientData.raw?.task;
 
       const initKit = Number(patientData.kit_number || patientData.kitNumber || patientData.raw?.kit_number || 1);
       setSelectedKitNumber(initKit);
@@ -1137,11 +1153,12 @@ export default function PrescriptionModal({ isOpen, onClose, patientData }) {
       const fetchPromises = [];
 
       // 2a. Fetch prescription from MongoDB (authoritative for Rx, kit number, and clinic history)
-      if (targetId || leadId || taskId || cleanMobile) {
+      if (targetId || orderIdVal || leadId || taskId || cleanMobile) {
         fetchPromises.push(
           API.get('/prescriptions/get-by-target', {
             params: {
               targetId: targetId ? String(targetId) : undefined,
+              orderId: orderIdVal ? String(orderIdVal) : undefined,
               leadId: leadId ? String(leadId) : undefined,
               taskId: taskId ? String(taskId) : undefined,
               phone: cleanMobile || undefined,
@@ -1209,7 +1226,8 @@ export default function PrescriptionModal({ isOpen, onClose, patientData }) {
           }
         }
 
-        // Apply fallback vitals in order of specificity so every missing field gets filled
+        // Apply fallback vitals & medicines in order of specificity so every missing field gets filled
+        let fallbackMeds = null;
         for (const fallbackVitalsObj of [phoneSearchResult, leadResult, verificationResult]) {
           if (!fallbackVitalsObj) continue;
           const doc = getAssignedDoctorName(fallbackVitalsObj);
@@ -1217,9 +1235,12 @@ export default function PrescriptionModal({ isOpen, onClose, patientData }) {
             setClinic((prev) => ({ ...prev, doctorName: formatDocTitle(doc) }));
           }
           applyVitals(fallbackVitalsObj);
+          const foundMeds = extractMeds(fallbackVitalsObj);
+          if (foundMeds) fallbackMeds = foundMeds;
         }
 
         // Apply prescription (highest authority)
+        let appliedPrescriptionMeds = false;
         if (prescriptionResult) {
           const pData = prescriptionResult.data;
           const fetchedKits = Array.isArray(prescriptionResult.allKits)
@@ -1235,6 +1256,7 @@ export default function PrescriptionModal({ isOpen, onClose, patientData }) {
 
             if (Array.isArray(pData.prescribedMedicines) && pData.prescribedMedicines.length > 0) {
               setPrescribedMedicines(pData.prescribedMedicines);
+              appliedPrescriptionMeds = true;
             }
             if (Array.isArray(pData.complaints) && pData.complaints.length > 0) {
               setComplaints(pData.complaints);
@@ -1249,6 +1271,10 @@ export default function PrescriptionModal({ isOpen, onClose, patientData }) {
             }
             applyVitals(pData);
           }
+        }
+
+        if (!appliedPrescriptionMeds && mList.length === 0 && fallbackMeds && fallbackMeds.length > 0) {
+          setPrescribedMedicines(fallbackMeds);
         }
       });
 
@@ -1353,9 +1379,17 @@ export default function PrescriptionModal({ isOpen, onClose, patientData }) {
         prescribedMedicines: prescribedMedicines,
       };
 
-      const targetId = patientData._id || patientData.id || patientData.pid;
-      const leadId = patientData.lead?._id || patientData.lead || patientData.lead_id?._id || patientData.lead_id;
-      const taskId = patientData.task?._id || patientData.task;
+      const targetId = patientData._id || patientData.raw?._id || patientData.id || patientData.pid;
+      const leadId =
+        patientData.lead?._id ||
+        patientData.lead ||
+        patientData.lead_id?._id ||
+        patientData.lead_id ||
+        patientData.raw?.lead_id?._id ||
+        patientData.raw?.lead_id ||
+        patientData.raw?.lead?._id ||
+        patientData.raw?.lead;
+      const taskId = patientData.task?._id || patientData.task || patientData.raw?.task?._id || patientData.raw?.task;
 
       // 1. Save to dedicated MongoDB Prescription collection with multi-kit tracking
       const saveRes = await API.post('/prescriptions/save', {

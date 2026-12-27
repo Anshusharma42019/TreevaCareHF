@@ -3,7 +3,7 @@ import { useEffect, useState, useCallback } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
-import { getVerificationRecords, syncVerificationRecords, updateVerificationStatus, updateVerificationRecord, updateTask, deleteVerificationRecord, getOnHoldVerificationRecords } from '../services/task.service';
+import { getVerificationRecords, syncVerificationRecords, updateVerificationStatus, updateVerificationRecord, addVerificationNote, updateTask, deleteVerificationRecord, getOnHoldVerificationRecords } from '../services/task.service';
 import { useAutoRefresh } from '../hooks/useAutoRefresh';
 import { updateLead, markCNP, createCallAgain } from '../services/lead.service';
 import { getUsers } from '../services/user.service';
@@ -88,6 +88,8 @@ export default function Verification() {
   const [onHoldDate, setOnHoldDate] = useState('');
   const [onHoldReason, setOnHoldReason] = useState('');
   const [showOnHoldPicker, setShowOnHoldPicker] = useState(false);
+  const [noteText, setNoteText] = useState('');
+  const [addingNote, setAddingNote] = useState(false);
   const [dayFilter, setDayFilter] = useState('all');
   const [customDate, setCustomDate] = useState('');
   const [search, setSearch] = useState('');
@@ -375,28 +377,39 @@ export default function Verification() {
     if (!target?._id) return;
     setUpdating(target._id);
 
-    const isRemovingStatus = ['verified', 'dispatch', 'dispatched', 'rejected', 'on_hold'].includes(status);
+    const isRemovingStatus = ['verified', 'dispatch', 'dispatched', 'rejected', 'on_hold', 'pending'].includes(status);
 
     // ⚡ Instant Optimistic UI Removal (0.1ms)
     if (isRemovingStatus) {
-      setRecords(prev => prev.filter(r => r._id !== target._id));
-      setOnHoldRecords(prev => prev.filter(r => r._id !== target._id));
+      if (status === 'pending') {
+        setOnHoldRecords(prev => prev.filter(r => r._id !== target._id));
+        setRecords(prev => [{ ...target, status: 'pending' }, ...prev.filter(r => r._id !== target._id)]);
+      } else {
+        setRecords(prev => prev.filter(r => r._id !== target._id));
+        setOnHoldRecords(prev => prev.filter(r => r._id !== target._id));
+      }
       setSelected(null);
+      setShowOnHoldPicker(false);
+      setOnHoldReason('');
+      setOnHoldDate('');
     }
 
     try {
       if (status === 'pending' && !target.task) {
         const leadId = target.lead?._id || target.lead;
         if (leadId) await updateLead(leadId, { status: 'new' });
-        setOnHoldRecords(prev => prev.filter(r => r._id !== target._id));
-        setSelected(null);
+        await Promise.all([load(true), loadOnHold(true)]);
+        toast.success('Moved to Verification');
         return;
       }
       await updateVerificationStatus(target._id, status, holdDate, holdReason);
-      if (status === 'on_hold') {
-        loadOnHold(true);
-      } else {
-        load(true);
+      await Promise.all([load(true), loadOnHold(true)]);
+      if (status === 'pending') {
+        toast.success('Moved to Verification');
+      } else if (status === 'on_hold') {
+        toast.success('Moved to On Hold');
+      } else if (['verified', 'dispatch', 'dispatched'].includes(status)) {
+        toast.success('Dispatched to Ready to Shipment');
       }
     } catch (err) {
       if (err.response?.status === 404) {
@@ -405,7 +418,7 @@ export default function Verification() {
         setSelected(null);
       } else {
         if (isRemovingStatus) {
-          load(true); // Re-fetch on error to revert optimistic deletion if failed
+          await Promise.all([load(true), loadOnHold(true)]); // Re-fetch on error to revert optimistic update
         }
         alert(err.response?.data?.message || err.message || 'Update failed');
       }
@@ -444,8 +457,85 @@ export default function Verification() {
 
   const handleSelect = async (r) => {
     const isActive = selected?._id === r._id;
+    setShowOnHoldPicker(false);
+    setOnHoldReason('');
+    setOnHoldDate('');
+    setNoteText('');
+    setEditMode(false);
     if (isActive) { setSelected(null); return; }
     setSelected(flattenRecord(r));
+  };
+
+  const handleAddNote = async (e) => {
+    if (e) e.preventDefault();
+    const text = noteText.trim();
+    if (!text || !selected?._id || addingNote) return;
+    setAddingNote(true);
+    try {
+      const updatedNotes = await addVerificationNote(selected._id, text);
+      setSelected(prev => (prev ? { ...prev, notes: updatedNotes } : prev));
+      setRecords(prev => prev.map(r => (r._id === selected._id ? { ...r, notes: updatedNotes } : r)));
+      setOnHoldRecords(prev => prev.map(r => (r._id === selected._id ? { ...r, notes: updatedNotes } : r)));
+      setNoteText('');
+      toast.success('Comment added');
+    } catch (err) {
+      toast.error(err?.response?.data?.message || err.message || 'Failed to add comment');
+    } finally {
+      setAddingNote(false);
+    }
+  };
+
+  const renderCommentsSection = () => {
+    const notes = (Array.isArray(selected?.notes) ? selected.notes : []).filter(
+      n => n.source === 'verification'
+    );
+    return (
+      <>
+        <SectionHead label={`Comments (${notes.length})`} />
+        <div className="space-y-2 py-2">
+          {notes.length === 0 ? (
+            <p className="text-xs text-gray-400 italic">No comments yet</p>
+          ) : (
+            <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1 custom-scrollbar">
+              {[...notes].reverse().map((n, idx) => (
+                <div key={n._id || idx} className="bg-gray-50 border border-gray-100 rounded-xl px-3 py-2">
+                  <p className="text-xs text-gray-800 whitespace-pre-wrap leading-relaxed">{n.text}</p>
+                  <div className="flex items-center justify-between mt-1 text-[10px] text-gray-400 font-medium">
+                    <span>{n.createdByName || n.createdBy?.name || 'Staff'}</span>
+                    <span>
+                      {n.createdAt
+                        ? new Date(n.createdAt).toLocaleString('en-IN', {
+                            day: 'numeric',
+                            month: 'short',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })
+                        : ''}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          <form onSubmit={handleAddNote} className="flex gap-2 pt-1">
+            <input
+              type="text"
+              value={noteText}
+              onChange={e => setNoteText(e.target.value)}
+              placeholder="Add a comment..."
+              className="flex-1 border border-gray-200 rounded-xl px-3 py-2 text-xs bg-gray-50 focus:outline-none focus:ring-2 focus:ring-green-400 focus:border-transparent transition"
+            />
+            <button
+              type="submit"
+              disabled={!noteText.trim() || addingNote}
+              className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-green-600 hover:bg-green-700 transition disabled:opacity-40 shrink-0"
+            >
+              {addingNote ? 'Adding...' : 'Add'}
+            </button>
+          </form>
+        </div>
+      </>
+    );
   };
 
   const sf = (k, v) => setEditForm(f => ({ ...f, [k]: v }));
@@ -959,8 +1049,8 @@ export default function Verification() {
                 {selected.status === 'on_hold' && (
                   <>
                     <SectionHead label="Hold Info" />
-                    <DetailRow label="Hold Reason" value={selected.onHoldReason} />
-                    <DetailRow label="Hold Until" value={selected.onHoldUntil ? new Date(selected.onHoldUntil).toLocaleDateString() : null} />
+                    <DetailRow label="Hold Reason" value={selected.onHoldReason || selected.lead?.onHoldReason} showEmpty />
+                    <DetailRow label="Hold Until" value={(selected.onHoldUntil || selected.lead?.onHoldUntil) ? new Date(selected.onHoldUntil || selected.lead?.onHoldUntil).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : null} showEmpty />
                   </>
                 )}
 
@@ -973,6 +1063,7 @@ export default function Verification() {
                   </div>
                 )}
                 <DetailRow label="Call Date" value={selected.reminderAt ? new Date(selected.reminderAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : null} />
+                {renderCommentsSection()}
               </>
             )}
           </div>
@@ -1175,6 +1266,14 @@ export default function Verification() {
                   <DetailRow label="Pincode" value={selected.pincode || selected.lead?.pincode} showEmpty />
                   <DetailRow label="Landmark" value={selected.landmark || selected.lead?.landmark} showEmpty />
 
+                  {selected.status === 'on_hold' && (
+                    <>
+                      <SectionHead label="Hold Info" />
+                      <DetailRow label="Hold Reason" value={selected.onHoldReason || selected.lead?.onHoldReason} showEmpty />
+                      <DetailRow label="Hold Until" value={(selected.onHoldUntil || selected.lead?.onHoldUntil) ? new Date(selected.onHoldUntil || selected.lead?.onHoldUntil).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : null} showEmpty />
+                    </>
+                  )}
+
                   <SectionHead label="Order Details" />
                   <DetailRow label="Price" value={selected.price != null ? `₹${selected.price}` : null} />
                   {selected.relief_percentage != null && (
@@ -1185,25 +1284,71 @@ export default function Verification() {
                   )}
                   <DetailRow label="Call Date" value={selected.reminderAt ? new Date(selected.reminderAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : null} />
 
+                  {renderCommentsSection()}
+
                   <div className="flex flex-col gap-3 pt-6 pb-4">
                     {selected?.status === 'on_hold' ? (
                       <div className="flex gap-2.5 w-full">
-                        <button onClick={() => handleStatusUpdate('pending')}
-                          className="flex-1 py-4 rounded-xl text-[11px] font-bold text-white shadow-lg shadow-blue-900/10 transition-all active:scale-[0.98] flex items-center justify-center gap-2 bg-gradient-to-r from-blue-500 to-blue-600">
+                        <button onClick={() => handleStatusUpdate('pending')} disabled={updating}
+                          className="flex-1 py-4 rounded-xl text-[11px] font-bold text-white shadow-lg shadow-blue-900/10 transition-all active:scale-[0.98] flex items-center justify-center gap-2 bg-gradient-to-r from-blue-500 to-blue-600 disabled:opacity-50">
                           MOVE TO VERIFICATION
                         </button>
                       </div>
                     ) : (
-                      <div className="flex gap-2.5 w-full">
-                        <button onClick={() => handleStatusUpdate('dispatch')}
-                          className="flex-1 py-4 rounded-xl text-[11px] font-bold text-white shadow-lg shadow-emerald-900/10 transition-all active:scale-[0.98] flex items-center justify-center gap-2"
-                          style={{ background: 'linear-gradient(135deg, #10b981, #059669)' }}>
-                          <VerifyIcon className="w-4 h-4" /> DISPATCH
-                        </button>
-                        <button onClick={startEdit}
-                          className="px-6 py-4 rounded-xl text-[11px] font-bold text-blue-600 bg-blue-50 border border-blue-100 transition-all active:scale-[0.98]">
-                          EDIT
-                        </button>
+                      <div className="flex flex-col gap-2.5 w-full">
+                        <div className="flex gap-2.5 w-full">
+                          <button onClick={() => handleStatusUpdate('dispatch')} disabled={updating}
+                            className="flex-1 py-4 rounded-xl text-[11px] font-bold text-white shadow-lg shadow-emerald-900/10 transition-all active:scale-[0.98] flex items-center justify-center gap-2 disabled:opacity-50"
+                            style={{ background: 'linear-gradient(135deg, #10b981, #059669)' }}>
+                            <VerifyIcon className="w-4 h-4" /> DISPATCH
+                          </button>
+                          <button onClick={() => setShowOnHoldPicker(v => !v)} disabled={updating}
+                            className="px-5 py-4 rounded-xl text-[11px] font-bold text-white bg-gradient-to-r from-gray-500 to-gray-600 shadow-md transition-all active:scale-[0.98] disabled:opacity-50">
+                            ON HOLD
+                          </button>
+                          <button onClick={startEdit}
+                            className="px-5 py-4 rounded-xl text-[11px] font-bold text-blue-600 bg-blue-50 border border-blue-100 transition-all active:scale-[0.98]">
+                            EDIT
+                          </button>
+                        </div>
+                        {showOnHoldPicker && (
+                          <div className="flex flex-col gap-2 bg-gray-50 p-3 rounded-xl border border-gray-200">
+                            <input
+                              placeholder="Reason (e.g. call back later)"
+                              value={onHoldReason}
+                              onChange={e => setOnHoldReason(e.target.value)}
+                              className="w-full bg-white border border-gray-200 rounded-lg px-3 py-2 text-xs focus:outline-none focus:ring-1 focus:ring-gray-400"
+                            />
+                            <input
+                              type="date"
+                              value={onHoldDate}
+                              onChange={e => setOnHoldDate(e.target.value)}
+                              min={new Date().toISOString().slice(0, 10)}
+                              className="w-full bg-white border border-gray-200 rounded-lg px-3 py-2 text-xs focus:outline-none"
+                            />
+                            <div className="flex gap-2">
+                              <button
+                                onClick={() => {
+                                  handleStatusUpdate('on_hold', onHoldDate, onHoldReason);
+                                  setShowOnHoldPicker(false);
+                                  setOnHoldReason('');
+                                  setOnHoldDate('');
+                                }}
+                                disabled={updating || !onHoldDate || !onHoldReason}
+                                className="flex-1 py-2.5 bg-gray-800 text-white text-xs font-bold rounded-lg disabled:opacity-40 transition"
+                              >
+                                Confirm On Hold
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => { setShowOnHoldPicker(false); setOnHoldReason(''); setOnHoldDate(''); }}
+                                className="px-4 py-2.5 text-xs font-bold text-gray-500 bg-white border border-gray-200 rounded-lg"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
                     <button onClick={(e) => handleDelete(selected._id, e)}
